@@ -345,6 +345,100 @@ If SILENCE-WARNINGS is non-nil, stderr output is not displayed."
       (kill-buffer stderr-buffer))
     result))
 
+(defun kubel--spawn-process (name args callback)
+  "Spawn kubectl with ARGS, call CALLBACK with stdout string on exit.
+NAME is a process identifier.
+ARGS is a list of arguments to pass to kubectl.
+CALLBACK is called with the stdout string when the process exits successfully."
+  (let* ((cmd (append (list kubel-kubectl) args))
+         (output-buffer (generate-new-buffer (format " *kubel-async:%s*" name)))
+         (error-buffer (generate-new-buffer (format " *kubel-async:%s:err*" name)))
+         (kubel-buf (current-buffer)))
+    (kubel--log-command name cmd)
+    (make-process
+     :name name
+     :buffer output-buffer
+     :stderr error-buffer
+     :file-handler t
+     :command cmd
+     :sentinel
+     (lambda (process _event)
+       (when (memq (process-status process) '(exit signal))
+         (let ((exit-code (process-exit-status process))
+               (stdout (when (buffer-live-p output-buffer)
+                         (with-current-buffer output-buffer
+                           (buffer-string))))
+               (stderr (when (buffer-live-p error-buffer)
+                         (with-current-buffer error-buffer
+                           (buffer-string)))))
+           (kubel--append-to-process-buffer
+            (format "[%s]\nexit-code: %s" name exit-code))
+           (when (buffer-live-p kubel-buf)
+             (with-current-buffer kubel-buf
+               (if (eq 0 exit-code)
+                   (progn
+                     (kubel--clear-header-error)
+                     (when callback
+                       (funcall callback (or stdout ""))))
+                 (kubel--handle-stderr (or stderr "")))))
+           (when (buffer-live-p output-buffer)
+             (kill-buffer output-buffer))
+           (when (buffer-live-p error-buffer)
+             (kill-buffer error-buffer))))))))
+
+(defun kubel--completing-read-async (prompt cached-candidates-fn command &optional on-output)
+  "Prompt with `completing-read' while asynchronously fetching candidates.
+PROMPT is the prompt string.
+CACHED-CANDIDATES-FN is a function returning a list of cached candidates.
+COMMAND is the full command to run as a list of strings.
+ON-OUTPUT is an optional function called with stdout when the process exits.
+Returns the user's selection."
+  (let* ((output-buffer (generate-new-buffer " *kubel-async-completion*"))
+         (error-buffer (generate-new-buffer " *kubel-async-completion:err*"))
+         (update-timer
+          (run-with-timer 0 0.5
+                          (lambda ()
+                            (when (bound-and-true-p vertico--input)
+                              (setq vertico--input t)
+                              (vertico--exhibit))
+                            (when (bound-and-true-p icomplete-mode)
+                              (icomplete-exhibit))))))
+    (unwind-protect
+        (progn
+          (make-process
+           :name "kubel-async-completion"
+           :buffer output-buffer
+           :stderr error-buffer
+           :file-handler t
+           :command command
+           :sentinel
+           (lambda (process _event)
+             (when (memq (process-status process) '(exit signal))
+               (when (and on-output
+                          (eq 0 (process-exit-status process))
+                          (buffer-live-p output-buffer))
+                 (funcall on-output
+                          (with-current-buffer output-buffer
+                            (buffer-string)))))))
+          (completing-read
+           prompt
+           (lambda (string pred action)
+             (let* ((live-data (when (buffer-live-p output-buffer)
+                                 (split-string
+                                  (string-trim
+                                   (with-current-buffer output-buffer
+                                     (buffer-string)))
+                                  "[ \n]+" t)))
+                    (cached-data (when cached-candidates-fn
+                                   (funcall cached-candidates-fn)))
+                    (candidates (delete-dups (append live-data cached-data))))
+               (complete-with-action action candidates string pred)))))
+      (cancel-timer update-timer)
+      (when (buffer-live-p output-buffer)
+        (kill-buffer output-buffer))
+      (when (buffer-live-p error-buffer)
+        (kill-buffer error-buffer)))))
+
 (defvar-local kubel-namespace kubel-default-namespace
   "Current namespace.")
 
@@ -376,9 +470,8 @@ If SILENCE-WARNINGS is non-nil, stderr output is not displayed."
 
 (defvar-local kubel--kubernetes-resources-list-cached nil)
 
-(defvar-local kubel--parent-buffer nil
-  "The buffer that spawned this kubel buffer.
-Used for back-navigation when pressing q.")
+(defvar-local kubel--refresh-counter 0
+  "Counter for staleness protection of async refreshes.")
 
 (defun kubel--kubernetes-resources-list ()
   "Get list of resources from cache or from fetching the api resource."
@@ -542,55 +635,56 @@ NAME is the buffer name."
     (get-buffer-create name))
   (pop-to-buffer-same-window name))
 
-(defun kubel--process-error-buffer (process-name)
-  "Return the error buffer name for the PROCESS-NAME."
-  (format "*%s:err*" process-name))
-
-(defun kubel--sentinel (callback)
-  "Sentinel function used by `kubel--exec-async'.
-CALLBACK is called when process completes successfully."
-  (lambda (process event)
-    (let* ((process-name (process-name process))
-           (exit-status (process-exit-status process))
-           (error-buffer (kubel--process-error-buffer process-name)))
-      (kubel--append-to-process-buffer (format "[%s]\nexit-code: %s" process-name exit-status))
-      (if (eq 0 exit-status)
-          (progn
-            (kubel--clear-header-error)
-            (when callback (funcall callback)))
-        (kubel--handle-stderr (with-current-buffer error-buffer
-                                (buffer-string))))
-      ;; Clean up error buffer
-      (when (get-buffer error-buffer)
-        (kill-buffer error-buffer)))))
-
 (defun kubel--exec-async (process-name args &optional readonly callback)
   "Run kubectl asynchronously with ARGS, showing output in a buffer.
 
 PROCESS-NAME is an identifier for the process.  Default to \"kubel-command\".
 ARGS is a list of arguments.
 CALLBACK is a function that will be executed when the command completes.
-READONLY if non-nil, buffer will be in `view-mode'."
+READONLY if non-nil, buffer will be in `view-mode'.
+
+The output buffer is displayed only after the process completes successfully.
+Stderr is captured in a temporary buffer and shown via the error overlay."
   (when (equal process-name "")
     (setq process-name "kubel-command"))
-  (let ((buffer-name (format "*kubel-resource:%s:%s:%s*" kubel-context kubel-namespace (string-join args "_")))
-        (error-buffer (kubel--process-error-buffer process-name))
-        (cmd (append (list kubel-kubectl) (kubel--get-context-namespace) args)))
+  (let* ((buffer-name (format "*kubel-resource:%s:%s:%s*" kubel-context kubel-namespace (string-join args "_")))
+         (stderr-buffer (generate-new-buffer (format " *kubel-stderr:%s*" process-name)))
+         (cmd (append (list kubel-kubectl) (kubel--get-context-namespace) args))
+         (kubel-buf (current-buffer)))
     (when (get-buffer buffer-name)
       (kill-buffer buffer-name))
-    (when (get-buffer error-buffer)
-      (kill-buffer error-buffer))
     (kubel--log-command process-name cmd)
+    (message "Running: %s" process-name)
     (make-process :name process-name
-                  :buffer buffer-name
-                  :sentinel (kubel--sentinel callback)
+                  :buffer (get-buffer-create buffer-name)
+                  :sentinel
+                  (lambda (process _event)
+                    (when (memq (process-status process) '(exit signal))
+                      (let ((exit-code (process-exit-status process)))
+                        (kubel--append-to-process-buffer
+                         (format "[%s]\nexit-code: %s" process-name exit-code))
+                        (if (eq 0 exit-code)
+                            (progn
+                              (when (buffer-live-p kubel-buf)
+                                (with-current-buffer kubel-buf
+                                  (kubel--clear-header-error)))
+                              (pop-to-buffer-same-window buffer-name)
+                              (when readonly
+                                (with-current-buffer buffer-name
+                                  (view-mode)))
+                              (when callback (funcall callback)))
+                          (let ((stderr-content
+                                 (when (buffer-live-p stderr-buffer)
+                                   (with-current-buffer stderr-buffer
+                                     (buffer-string)))))
+                            (when (buffer-live-p kubel-buf)
+                              (with-current-buffer kubel-buf
+                                (kubel--handle-stderr stderr-content)))))
+                        (when (buffer-live-p stderr-buffer)
+                          (kill-buffer stderr-buffer)))))
                   :file-handler t
-                  :stderr (get-buffer-create error-buffer)
-                  :command cmd)
-    (pop-to-buffer-same-window buffer-name)
-    (if readonly
-        (with-current-buffer buffer-name
-          (view-mode)))))
+                  :stderr stderr-buffer
+                  :command cmd)))
 
 (defun kubel--get-resource-under-cursor ()
   "Utility function to get the name of the resource under the cursor.
@@ -646,10 +740,14 @@ TYPE is containers or initContainers."
   "Prompt user to select an instance out of a list of resources.
 
 NAME is the string name of the resource."
-  (let ((cmd (format "%s get %s -o=jsonpath='{.items[*].metadata.name}'"
-                     (kubel--get-command-prefix) name)))
-    (completing-read (concat (s-upper-camel-case name) ": ")
-                     (split-string (kubel--exec-sync cmd) " "))))
+  (kubel--completing-read-async
+   (concat (s-upper-camel-case name) ": ")
+   nil
+   (append (list kubel-kubectl)
+           (kubel--get-context-namespace)
+           (kubel--get-selector)
+           (list "get" name "-o" "jsonpath={.items[*].metadata.name}"))
+   nil))
 
 (defun kubel--describe-resource (name &optional describe)
   "Describe a specific resource.
@@ -718,18 +816,9 @@ TYPENAME is the resource type/name."
     (kill-buffer (current-buffer))))
 
 (defun kubel-go-back ()
-  "Kill current buffer and return to parent kubel buffer.
-If no parent buffer exists, call `quit-window'."
+  "Quit the current kubel window."
   (interactive)
-  (let ((parent kubel--parent-buffer))
-    (if (and parent (buffer-live-p parent))
-        (progn
-          (kill-buffer (current-buffer))
-          (switch-to-buffer parent)
-          ;; Re-display error overlay if there was an error
-          (when kubel--header-error
-            (kubel--set-header-error kubel--header-error)))
-      (quit-window))))
+  (quit-window))
 
 (defun kubel-kill-all-buffers ()
   "Kill all kubel-related buffers."
@@ -915,35 +1004,38 @@ If called with a prefix argument REFRESH, refreshes
 the context caches, including the cached resource list."
   (interactive "P")
   (when refresh (kubel--invalidate-context-caches))
-  (let* ((namespace (completing-read "Namespace: " (kubel--list-namespace)
-                                     nil nil nil nil "default"))
-         (kubel--buffer (get-buffer (kubel--buffer-name)))
-         (parent-buffer (current-buffer))
-         (last-default-directory (when kubel--buffer
-                                   (with-current-buffer kubel--buffer default-directory))))
-    (with-current-buffer (clone-buffer)
-      (setq kubel--parent-buffer parent-buffer)
-      (setq kubel-namespace namespace)
-      (kubel--add-namespace-to-history namespace)
-      (switch-to-buffer (current-buffer))
-      (kubel-refresh last-default-directory))))
+  (let ((namespace
+         (if (eq kubel-use-namespace-list 'off)
+             (completing-read "Namespace: " kubel-namespace-history
+                              nil nil nil nil "default")
+           (kubel--completing-read-async
+            "Namespace: "
+            (lambda () (delete-dups
+                        (append (copy-sequence (or kubel--namespace-list-cached nil))
+                                kubel-namespace-history
+                                (list "default"))))
+            (append (list kubel-kubectl "--context" (or kubel-context ""))
+                    '("get" "namespace" "-o" "jsonpath={.items[*].metadata.name}"))
+            (lambda (output)
+              (setq kubel--namespace-list-cached
+                    (split-string output " " t)))))))
+    (setq kubel-namespace namespace)
+    (kubel--add-namespace-to-history namespace)
+    (kubel-refresh)))
 
 (defun kubel-set-context ()
   "Set the context."
   (interactive)
-  (let* ((kubel--buffer (get-buffer (kubel--buffer-name)))
-         (parent-buffer (current-buffer))
-         (last-default-directory (when kubel--buffer (with-current-buffer kubel--buffer default-directory))))
-    (with-current-buffer (clone-buffer)
-      (setq kubel--parent-buffer parent-buffer)
-      (setq kubel-context
-            (completing-read
-             "Select context: "
-             (split-string (kubel--exec-sync (format "%s config view -o jsonpath='{.contexts[*].name}'" kubel-kubectl)) " ")))
-      (kubel--invalidate-context-caches)
-      (setq kubel-namespace "default")
-      (switch-to-buffer (current-buffer))
-      (kubel-refresh last-default-directory))))
+  (let ((context
+         (kubel--completing-read-async
+          "Select context: "
+          nil
+          (list kubel-kubectl "config" "get-contexts" "-o" "name")
+          nil)))
+    (setq kubel-context context)
+    (kubel--invalidate-context-caches)
+    (setq kubel-namespace "default")
+    (kubel-refresh)))
 
 (defun kubel--add-selector-to-history (selector)
   "Add SELECTOR to history if it isn't there already."
@@ -966,19 +1058,12 @@ the context caches, including the cached resource list."
 (defun kubel-set-label-selector ()
   "Set the selector."
   (interactive)
-  (let ((parent-buffer (current-buffer)))
-    (with-current-buffer (clone-buffer)
-      (setq kubel--parent-buffer parent-buffer)
-      (let ((selector (completing-read
-                     "Selector: "
-                     (kubel--list-selectors))))
-      (when (equal selector "none")
-        (setq selector ""))
-      (setq kubel-selector selector))
-      (kubel--add-selector-to-history kubel-selector)
-      ;; Update pod list according to the label selector
-      (switch-to-buffer (current-buffer))
-      (kubel-refresh))))
+  (let ((selector (completing-read "Selector: " (kubel--list-selectors))))
+    (when (equal selector "none")
+      (setq selector ""))
+    (setq kubel-selector selector)
+    (kubel--add-selector-to-history kubel-selector)
+    (kubel-refresh)))
 
 (defun kubel--fetch-api-resource-list ()
   "Fetch the API resource list."
@@ -991,17 +1076,17 @@ If called with a prefix argument REFRESH, refreshes
 the context caches, including the cached resource list."
   (interactive "P")
   (when refresh (kubel--invalidate-context-caches))
-  (let* ((current-buffer-name (kubel--buffer-name))
-         (resource-list (kubel--kubernetes-resources-list))
-         (kubel--buffer (get-buffer current-buffer-name))
-         (parent-buffer (current-buffer))
-         (last-default-directory (when kubel--buffer (with-current-buffer kubel--buffer default-directory))))
-    (with-current-buffer (clone-buffer)
-      (setq kubel--parent-buffer parent-buffer)
-      (setq kubel-resource
-            (completing-read "Select resource: " resource-list))
-      (switch-to-buffer (current-buffer))
-      (kubel-refresh last-default-directory))))
+  (let ((resource
+         (kubel--completing-read-async
+          "Select resource: "
+          (lambda () (copy-sequence (or kubel--kubernetes-resources-list-cached nil)))
+          (append (list kubel-kubectl "--context" (or kubel-context ""))
+                  '("api-resources" "-o" "name" "--no-headers=true"))
+          (lambda (output)
+            (setq kubel--kubernetes-resources-list-cached
+                  (split-string output "\n" t))))))
+    (setq kubel-resource resource)
+    (kubel-refresh)))
 
 (defun kubel-set-output-format ()
   "Set output format of kubectl."
@@ -1449,8 +1534,9 @@ When called interactively, prompts for a buffer belonging to kubel."
 
 ;;;###autoload
 (defun kubel-refresh (&optional directory)
-  "Refresh the current kubel buffer, calling kubectl using the configured
-context, namespace, and resource.
+  "Refresh the current kubel buffer asynchronously.
+Spawns a kubectl process in the background; the buffer shows \"Loading...\"
+until results arrive.  Uses `kubel--refresh-counter' for staleness protection.
 
 DIRECTORY is optional for TRAMP support."
   (interactive)
@@ -1458,26 +1544,45 @@ DIRECTORY is optional for TRAMP support."
   (when directory (setq default-directory directory))
   (let ((name (kubel--buffer-name)))
     ;; Remove old buffer if exist but not is current buffer
-    (if (get-buffer name)
-        (unless (equal (buffer-name (current-buffer)) name)
-          (kill-buffer (get-buffer name))))
+    (when (get-buffer name)
+      (unless (equal (buffer-name (current-buffer)) name)
+        (kill-buffer (get-buffer name))))
     (rename-buffer name)
     (message (format "Running kubectl for: %s..." name)))
-  (let ((entries (kubel--populate-list)))
-    (setq tabulated-list-format (car entries))
-    (setq tabulated-list-entries (cadr entries)))   ; TODO handle "No resource found"
-  (setq tabulated-list-sort-key kubel--list-sort-key)
-  (setq tabulated-list-sort-key nil)
+  ;; Show "Loading..." immediately
+  (setq tabulated-list-format [("Loading..." 100 t)])
+  (setq tabulated-list-entries '())
   (tabulated-list-init-header)
-  (let ((line-num (line-number-at-pos (point)))
-        (current-id (tabulated-list-get-id)))
-    (tabulated-list-print t)
-    (unless (string-equal current-id (tabulated-list-get-id))
-      ;; tabulated-list could not follow the current entry, then fallback on
-      ;; keeping the same line.
-      (goto-char (point-min))
-      (forward-line (1- line-num))))
-  (kubel--current-state))
+  (tabulated-list-print t)
+  ;; Spawn async kubectl process
+  (let* ((id (cl-incf kubel--refresh-counter))
+         (buf (current-buffer))
+         (args (append (kubel--get-context-namespace)
+                       (kubel--get-selector)
+                       (list "get" kubel-resource)
+                       (when kubel-list-wide '("-o" "wide")))))
+    (kubel--spawn-process
+     (format "kubel-refresh-%d" id)
+     args
+     (lambda (stdout)
+       (when (and (= id (buffer-local-value 'kubel--refresh-counter buf))
+                  (buffer-live-p buf))
+         (with-current-buffer buf
+           (when (string-prefix-p "No resources found" stdout)
+             (message "No resources found"))
+           (let ((entrylist (kubel--parse-body stdout)))
+             (setq tabulated-list-format (kubel--get-list-format entrylist))
+             (setq tabulated-list-entries (kubel--get-list-entries entrylist)))
+           (setq tabulated-list-sort-key kubel--list-sort-key)
+           (setq tabulated-list-sort-key nil)
+           (tabulated-list-init-header)
+           (let ((line-num (line-number-at-pos (point)))
+                 (current-id (tabulated-list-get-id)))
+             (tabulated-list-print t)
+             (unless (string-equal current-id (tabulated-list-get-id))
+               (goto-char (point-min))
+               (forward-line (1- line-num))))
+           (kubel--current-state)))))))
 
 ;;;###autoload
 (defun kubel-open (context namespace resource &optional directory)
@@ -1495,14 +1600,28 @@ DIRECTORY is optional for TRAMP support."
         (pop-to-buffer-same-window tmpname)
         (kubel-refresh directory)))))
 
-(defun kubel--init-context ()
-  "Initialize context and namespace if not already set.
-Defers the kubectl call until first use to avoid blocking Emacs startup."
-  (unless kubel-context
-    (setq kubel-context
-          (replace-regexp-in-string
-           "\n" "" (kubel--exec-sync "kubectl config current-context")))
-    (setq kubel-namespace kubel-default-namespace)))
+(defun kubel--init-context (&optional directory)
+  "Initialize context and namespace asynchronously.
+Shows \"Loading...\" immediately, then fetches the current kubectl context
+in the background.  Once received, sets `kubel-context' and triggers
+the first `kubel-refresh'.
+
+DIRECTORY is optional for TRAMP support."
+  ;; Show loading state
+  (setq tabulated-list-format [("Loading..." 100 t)])
+  (setq tabulated-list-entries '())
+  (tabulated-list-init-header)
+  (tabulated-list-print t)
+  (let ((buf (current-buffer)))
+    (kubel--spawn-process
+     "kubel-init-context"
+     '("config" "current-context")
+     (lambda (stdout)
+       (when (buffer-live-p buf)
+         (with-current-buffer buf
+           (setq kubel-context (string-trim stdout))
+           (setq kubel-namespace kubel-default-namespace)
+           (kubel-refresh directory)))))))
 
 ;;;###autoload
 (defun kubel (&optional directory)
@@ -1516,8 +1635,9 @@ DIRECTORY is optional for TRAMP support."
       (switch-to-buffer (current-buffer))
       (unless (eq major-mode 'kubel-mode)
         (kubel-mode))
-      (kubel--init-context)
-      (kubel-refresh directory))))
+      (if kubel-context
+          (kubel-refresh directory)
+        (kubel--init-context directory)))))
 
 (define-derived-mode kubel-mode tabulated-list-mode "Kubel"
   "Special mode for kubel buffers."
